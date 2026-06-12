@@ -83,6 +83,58 @@ app.post('/api/token', (req, res) => {
   return res.json({ token, url: `${baseUrl}/?token=${token}` });
 });
 
+// Headless komut çalıştırma (salt-eklemeli; mobilestreamer'ın /api/token + /ws yolları etkilenmez).
+app.post('/api/exec', (req, res) => {
+  if (req.headers['x-api-key'] !== TOKEN_SECRET) {
+    return res.status(403).json({ error: 'Invalid API key' });
+  }
+  const { host, port = 22, user, useKey, password, privateKey, command, timeoutMs = 600000 } = req.body || {};
+  if (!host || !user || !command) {
+    return res.status(400).json({ error: 'host, user, command required' });
+  }
+
+  const connectOpts = { host, port, username: user, readyTimeout: 15000, keepaliveInterval: 10000 };
+  if (privateKey) {
+    connectOpts.privateKey = privateKey;
+  } else if (useKey === 'default' && process.env.SSH_DEFAULT_KEY_PATH) {
+    try {
+      connectOpts.privateKey = readFileSync(process.env.SSH_DEFAULT_KEY_PATH, 'utf8');
+    } catch (e) {
+      return res.status(500).json({ error: 'default key read failed: ' + e.message });
+    }
+  }
+  if (password) connectOpts.password = password;
+  if (!connectOpts.privateKey && !connectOpts.password) {
+    return res.status(400).json({ error: 'password, privateKey or useKey:default required' });
+  }
+
+  const started = Date.now();
+  const conn = new Client();
+  let settled = false;
+  const finish = (status, payload) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    try { conn.end(); } catch { /* noop */ }
+    res.status(status).json(payload);
+  };
+  const timer = setTimeout(() => finish(504, { error: 'exec timeout' }), timeoutMs);
+
+  conn.on('ready', () => {
+    conn.exec(command, (err, stream) => {
+      if (err) return finish(502, { error: err.message });
+      let stdout = '', stderr = '';
+      stream.on('data', (d) => { stdout += d.toString(); });
+      stream.stderr.on('data', (d) => { stderr += d.toString(); });
+      stream.on('close', (code) => {
+        finish(200, { exitCode: code ?? -1, stdout, stderr, durationMs: Date.now() - started });
+      });
+    });
+  });
+  conn.on('error', (err) => finish(502, { error: err.message }));
+  conn.connect(connectOpts);
+});
+
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
@@ -227,5 +279,7 @@ wss.on('connection', (ws, req) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`SSH Service running on port ${PORT}`);
+  console.log(`SSH Service running on port ${server.address().port}`);
 });
+
+export { app, server };
