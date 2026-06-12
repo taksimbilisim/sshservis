@@ -6,4 +6,7 @@ services:
     environment:
       - TOKEN_SECRET=${TOKEN_SECRET}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - SSH_DEFAULT_KEY_PATH=/keys/id_ed25519
+    volumes:
+      - ./keys:/keys:ro
     restart: unless-stopped
