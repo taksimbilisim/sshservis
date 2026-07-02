@@ -4,6 +4,10 @@ import assert from 'node:assert/strict';
 process.env.TOKEN_SECRET = 'test-secret';
 process.env.PORT = '0'; // rastgele port
 const { server } = await import('../src/server.js');
+// listen belirli bir HOST'a bağlanınca bir tick sonra tamamlanır → address() hazır olana kadar bekle.
+if (!server.address()) {
+  await new Promise((resolve) => server.once('listening', resolve));
+}
 const base = `http://127.0.0.1:${server.address().port}`;
 
 async function post(path, body, headers = {}) {
