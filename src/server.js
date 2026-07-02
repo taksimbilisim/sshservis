@@ -2,7 +2,7 @@ import express from 'express';
 import { createServer } from 'http';
 import { WebSocketServer } from 'ws';
 import { Client } from 'ssh2';
-import { randomBytes, createHmac } from 'crypto';
+import { randomBytes, createHmac, timingSafeEqual } from 'crypto';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
@@ -21,6 +21,16 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').filter(Bo
 
 // In-memory store for private keys (short-lived, cleared on restart)
 const keyStore = new Map();
+
+// Sabit-zaman string karşılaştırma (timing side-channel'ı kapatır). Sonuç `!==` ile AYNI
+// (doğru geçer, yanlış reddedilir); yalnız süre sabitlenir. timingSafeEqual farklı uzunluk /
+// string olmayan (undefined başlık) girdilerde throw eder → guard'la false döneriz.
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
 
 function isOriginAllowed(origin) {
   if (!origin || ALLOWED_ORIGINS.length === 0) return true;
@@ -49,7 +59,7 @@ function verifyToken(token) {
     const decoded = JSON.parse(Buffer.from(token, 'base64url').toString());
     const { sig, ...payload } = decoded;
     const expectedSig = createHmac('sha256', TOKEN_SECRET).update(JSON.stringify(payload)).digest('hex');
-    if (sig !== expectedSig) return null;
+    if (!safeEqual(sig, expectedSig)) return null;
     if (Date.now() > payload.exp) return null;
     return payload;
   } catch {
@@ -62,7 +72,7 @@ app.use(express.json());
 
 app.post('/api/token', (req, res) => {
   const authHeader = req.headers['x-api-key'];
-  if (authHeader !== TOKEN_SECRET) {
+  if (!safeEqual(authHeader, TOKEN_SECRET)) {
     return res.status(403).json({ error: 'Invalid API key' });
   }
 
@@ -88,7 +98,7 @@ app.post('/api/token', (req, res) => {
 
 // Headless komut çalıştırma (salt-eklemeli; mobilestreamer'ın /api/token + /ws yolları etkilenmez).
 app.post('/api/exec', (req, res) => {
-  if (req.headers['x-api-key'] !== TOKEN_SECRET) {
+  if (!safeEqual(req.headers['x-api-key'], TOKEN_SECRET)) {
     return res.status(403).json({ error: 'Invalid API key' });
   }
   const { host, port = 22, user, useKey, password, privateKey, command, timeoutMs = 600000 } = req.body || {};

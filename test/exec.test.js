@@ -29,4 +29,10 @@ test('eksik alanda 400', async () => {
   assert.equal(r.status, 400);
 });
 
+test('yanlış (farklı uzunlukta) x-api-key 403 döner, throw etmez', async () => {
+  // safeEqual guard: farklı uzunluk timingSafeEqual'ı throw ettirmemeli → temiz 403.
+  const r = await post('/api/exec', { host: 'h', user: 'root', command: 'echo' }, { 'x-api-key': 'kisa' });
+  assert.equal(r.status, 403);
+});
+
 after(() => server.close());
