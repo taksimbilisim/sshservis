@@ -13,6 +13,9 @@ const server = createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
 const PORT = process.env.PORT || 3100;
+// Güvenlik: yalnız localhost'a bağlan → yalnız reverse proxy (127.0.0.1:3100) erişir,
+// port dışarı açık olsa bile internetten bağlanılamaz. HOST=0.0.0.0 ile bilinçli açılabilir.
+const HOST = process.env.HOST || '127.0.0.1';
 const TOKEN_SECRET = process.env.TOKEN_SECRET || randomBytes(32).toString('hex');
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').filter(Boolean);
 
@@ -278,8 +281,8 @@ wss.on('connection', (ws, req) => {
   ssh.connect(connectOpts);
 });
 
-server.listen(PORT, () => {
-  console.log(`SSH Service running on port ${server.address().port}`);
+server.listen(PORT, HOST, () => {
+  console.log(`SSH Service running on ${HOST}:${server.address().port}`);
 });
 
 export { app, server };
