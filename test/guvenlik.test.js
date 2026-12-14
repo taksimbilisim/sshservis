@@ -24,14 +24,17 @@ const beklenenIz = 'SHA256:' + createHash('sha256')
   .digest('base64')
   .replace(/=+$/, '');
 const yanlisIz = 'SHA256:' + 'A'.repeat(43);
+const baskaIz = 'SHA256:' + 'B'.repeat(43);
 
 const dizin = mkdtempSync(join(tmpdir(), 'sshservis-test-'));
 const anahtarYolu = join(dizin, 'id_ed25519');
 writeFileSync(anahtarYolu, istemciAnahtari.private, { mode: 0o600 });
 
 const calisanKomutlar = [];
+let kimlikDenemesi = 0; // sahte sunucuya gelen kullanıcı doğrulama istekleri
 const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) => {
   baglanti.on('authentication', (ctx) => {
+    kimlikDenemesi++;
     if (ctx.method === 'publickey' && ctx.key.data.equals(istemciGenel.getPublicSSH())) {
       if (!ctx.signature || istemciGenel.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true) return ctx.accept();
     }
@@ -57,7 +60,7 @@ const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) =
 await new Promise((r) => sshSunucu.listen(0, '127.0.0.1', r));
 const sshPort = sshSunucu.address().port;
 
-const YENI_AYARLAR = ['GOVDE_ANAHTARI_KAPALI', 'IZINLI_KOMUT_DESENI', 'YASAK_HOSTLAR'];
+const YENI_AYARLAR = ['GOVDE_ANAHTARI_KAPALI', 'IZINLI_KOMUT_DESENI', 'YASAK_HOSTLAR', 'YASAK_ANA_ANAHTARLAR'];
 const sunucular = [];
 let sayac = 0;
 async function sunucuAc(ayarlar) {
@@ -69,9 +72,12 @@ async function sunucuAc(ayarlar) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-const kisitli = await sunucuAc({ GOVDE_ANAHTARI_KAPALI: '1', IZINLI_KOMUT_DESENI: '^echo merhaba$', YASAK_HOSTLAR: '10.9.9.9' });
+// kisitli: listede BAŞKA bir parmak izi var → sahte sunucuya bağlantı eskisi gibi çalışmalı.
+const kisitli = await sunucuAc({ GOVDE_ANAHTARI_KAPALI: '1', IZINLI_KOMUT_DESENI: '^echo merhaba$', YASAK_HOSTLAR: '10.9.9.9', YASAK_ANA_ANAHTARLAR: baskaIz });
 const capasiz = await sunucuAc({ IZINLI_KOMUT_DESENI: 'echo merhaba', YASAK_HOSTLAR: '127.0.0.1, ::1' });
 const varsayilan = await sunucuAc({});
+// anahtarYasak: sahte sunucunun kendi ana anahtarı listede (hangi IP/aktarıcıdan gelinirse gelinsin).
+const anahtarYasak = await sunucuAc({ YASAK_ANA_ANAHTARLAR: ` ${baskaIz} , ${beklenenIz}` });
 
 async function post(base, path, body) {
   const res = await fetch(base + path, {
@@ -251,11 +257,68 @@ test('/api/token anaAnahtarIzi: uyuşursa terminal bağlanır', async () => {
 });
 
 test('/api/token anaAnahtarIzi biçimi bozuksa 400 ana_anahtar_izi_gecersiz', async () => {
-  for (const anaAnahtarIzi of ['abc', 'SHA256:kisa', beklenenIz + '=', 42]) {
+  for (const anaAnahtarIzi of ['abc', 'SHA256:kisa', beklenenIz + '=', 42, [beklenenIz], { iz: beklenenIz }]) {
     const r = await post(varsayilan, '/api/token', { ...yerel, password: 'gizli', anaAnahtarIzi });
     assert.equal(r.status, 400, JSON.stringify(anaAnahtarIzi));
     assert.equal(r.json.error, 'ana_anahtar_izi_gecersiz');
   }
+});
+
+// --- YASAK_ANA_ANAHTARLAR ---
+
+test('YASAK_ANA_ANAHTARLAR: listedeki ana anahtara exec 403 yasak_ana_anahtar, kimlik gönderilmez, komut çalışmaz', async () => {
+  const komutOnce = calisanKomutlar.length;
+  const kimlikOnce = kimlikDenemesi;
+  for (const govde of [{ password: 'gizli' }, { useKey: 'default' }, { privateKey: istemciAnahtari.private }]) {
+    const r = await post(anahtarYasak, '/api/exec', { ...yerel, ...govde, command: 'echo merhaba' });
+    assert.equal(r.status, 403, JSON.stringify(r.json));
+    assert.equal(r.json.error, 'yasak_ana_anahtar');
+  }
+  assert.equal(calisanKomutlar.length, komutOnce);
+  assert.equal(kimlikDenemesi, kimlikOnce);
+});
+
+test('YASAK_ANA_ANAHTARLAR: terminal 4006 ile kapanır, connected gelmez', async () => {
+  const kimlikOnce = kimlikDenemesi;
+  // Jetondaki beklenen iz uyuşsa da yasak liste önce gelir.
+  for (const ek of [{}, { anaAnahtarIzi: beklenenIz }]) {
+    const r = await post(anahtarYasak, '/api/token', { ...yerel, password: 'gizli', ...ek });
+    assert.equal(r.status, 200);
+    const s = await terminal(anahtarYasak, r.json.token);
+    assert.equal(s.kod, 4006);
+    assert.equal(s.neden, 'yasak_ana_anahtar');
+    assert.deepEqual(s.mesajlar, [{ type: 'error', message: 'yasak_ana_anahtar' }]);
+  }
+  assert.equal(kimlikDenemesi, kimlikOnce);
+});
+
+// --- /ws'te gövde anahtarı denetimi (TOKEN_SECRET'la imzalanmış elde jeton ayarı atlatamaz) ---
+
+test('GOVDE_ANAHTARI_KAPALI: /ws password ya da default dışı useKey taşıyan jetonu reddeder', async () => {
+  const kimlikOnce = kimlikDenemesi;
+  const temel = { host: '127.0.0.1', port: sshPort, user: 'root', exp: Date.now() + 60000, command: '' };
+  for (const ek of [{ password: 'gizli', useKey: false }, { password: 'gizli', useKey: 'default' }, { password: '', useKey: 'a'.repeat(32) }, { password: '', useKey: false }]) {
+    const s = await terminal(kisitli, jetonImzala({ ...temel, ...ek }));
+    assert.equal(s.kod, 4007, JSON.stringify(ek));
+    assert.equal(s.neden, 'govde_anahtari_kapali');
+    assert.deepEqual(s.mesajlar, [{ type: 'error', message: 'govde_anahtari_kapali' }]);
+  }
+  assert.equal(kimlikDenemesi, kimlikOnce);
+  const tamam = await terminal(kisitli, jetonImzala({ ...temel, password: '', useKey: 'default' }));
+  assert.deepEqual(tamam.mesajlar[0], { type: 'status', message: 'connected' });
+});
+
+// --- /ws: host denetiminden sonra ssh.connect'in fırlattığı hata süreci düşürmez ---
+
+test('YASAK_HOSTLAR açıkken bozuk anahtarlı terminal hatayla kapanır, süreç çökmez', { timeout: 10000 }, async () => {
+  const r = await post(capasiz, '/api/token', { host: '10.0.0.1', user: 'root', privateKey: 'bozuk-anahtar' });
+  assert.equal(r.status, 200);
+  const s = await terminal(capasiz, r.json.token);
+  assert.equal(s.mesajlar.length, 1);
+  assert.equal(s.mesajlar[0].type, 'error');
+  assert.match(s.mesajlar[0].message, /privateKey/);
+  const saglik = await fetch(capasiz + '/api/health');
+  assert.equal(saglik.status, 200);
 });
 
 // --- Geriye uyum: ayarlar yokken ---
@@ -291,6 +354,8 @@ test('bozuk ayar süreç başında hata verir', async () => {
   await assert.rejects(sunucuAc({ IZINLI_KOMUT_DESENI: 'echo merhaba)|(.*' }), /IZINLI_KOMUT_DESENI/);
   await assert.rejects(sunucuAc({ YASAK_HOSTLAR: '10.9.9.9,kl1.ornek.com' }), /YASAK_HOSTLAR/);
   await assert.rejects(sunucuAc({ YASAK_HOSTLAR: '10.9.9.0/33' }), /YASAK_HOSTLAR/);
+  await assert.rejects(sunucuAc({ YASAK_ANA_ANAHTARLAR: `${beklenenIz},SHA256:kisa` }), /YASAK_ANA_ANAHTARLAR/);
+  await assert.rejects(sunucuAc({ YASAK_ANA_ANAHTARLAR: 'MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48' }), /YASAK_ANA_ANAHTARLAR/);
 });
 
 after(async () => {

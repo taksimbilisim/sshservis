@@ -25,6 +25,9 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').filter(Bo
 // (SeyirPass ve Mobile Streamer etkilenmez). Süreç başında bir kez okunur; bozuk değer süreci
 // başlatmaz (sessizce kapalı kalmaz). Ayrıntı: .env.example.
 
+// OpenSSH SHA-256 parmak izi biçimi (ssh-keygen -l): "SHA256:" + 43 karakter base64, sonda '=' yok.
+const ANA_ANAHTAR_IZI_BICIMI = /^SHA256:[A-Za-z0-9+/]{43}$/;
+
 // GOVDE_ANAHTARI_KAPALI: /api/token ve /api/exec gövdesinde password/privateKey kabul edilmez,
 // yalnız useKey:"default" (SSH_DEFAULT_KEY_PATH). Boş, "0", "false", "no", "off" dışındaki her değer açar.
 const GOVDE_ANAHTARI_KAPALI = !['', '0', 'false', 'no', 'off'].includes((process.env.GOVDE_ANAHTARI_KAPALI || '').trim().toLowerCase());
@@ -32,6 +35,10 @@ const GOVDE_ANAHTARI_KAPALI = !['', '0', 'false', 'no', 'off'].includes((process
 const IZINLI_KOMUT = komutDeseniKur(process.env.IZINLI_KOMUT_DESENI);
 // YASAK_HOSTLAR: virgülle ayrılmış IP ya da CIDR; /api/exec, /api/token ve /ws bu adreslere gitmez.
 const YASAK_HOSTLAR = yasakHostlarKur(process.env.YASAK_HOSTLAR);
+// YASAK_ANA_ANAHTARLAR: virgülle ayrılmış SSH ana anahtar parmak izleri. Sunucu bu anahtarlardan
+// birini sunarsa /api/exec ve /ws bağlantıyı kullanıcı doğrulamasından ÖNCE keser (kimlik gitmez,
+// komut çalışmaz). IP listesinin aksine aktarıcı (TCP relay), IPv6 ya da başka adresle atlatılamaz.
+const YASAK_ANA_ANAHTARLAR = yasakAnaAnahtarlarKur(process.env.YASAK_ANA_ANAHTARLAR);
 
 // Desen her zaman ^(?:desen)$ olarak sarılır (çapa yazılmasa da komutun tamamına uygulanır) ve
 // bayraksız derlenir: m bayrağı olmadığından ^/$ yalnız komutun başı/sonudur, satır sonunda eşleşmez.
@@ -71,6 +78,17 @@ function yasakHostlarKur(deger) {
   return liste;
 }
 
+function yasakAnaAnahtarlarKur(deger) {
+  const ogeler = (deger || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (ogeler.length === 0) return null;
+  for (const oge of ogeler) {
+    if (!ANA_ANAHTAR_IZI_BICIMI.test(oge)) {
+      throw new Error(`YASAK_ANA_ANAHTARLAR geçersiz öğe "${oge}" (SHA256:<43 karakter base64> olmalı)`);
+    }
+  }
+  return new Set(ogeler);
+}
+
 // Hostu YASAK_HOSTLAR'a göre denetler. Ad verilirse dns.lookup ile çözülen BÜTÜN adresler denetlenir;
 // IPv4-eşlemeli IPv6 (::ffff:a.b.c.d) IPv4 kuralına takılır (BlockList). Başarıda bağlantı için
 // denetlenen adresi döner: çağıran ona bağlanır, denetimle bağlantı arasında DNS değişse de liste
@@ -105,7 +123,6 @@ function govdeAnahtariVar({ password, privateKey, useKey } = {}) {
 function anahtarIzi(anahtar) {
   return 'SHA256:' + createHash('sha256').update(anahtar).digest('base64').replace(/=+$/, '');
 }
-const ANA_ANAHTAR_IZI_BICIMI = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
 // In-memory store for private keys (short-lived, cleared on restart)
 const keyStore = new Map();
@@ -174,7 +191,7 @@ app.post('/api/token', async (req, res) => {
     return res.status(400).json({ error: 'host, user, and password/privateKey/useKey required' });
   }
   // İsteğe bağlı: verilirse terminal bağlantısında sunucunun ana anahtarı bununla karşılaştırılır.
-  if (anaAnahtarIzi != null && anaAnahtarIzi !== '' && !ANA_ANAHTAR_IZI_BICIMI.test(String(anaAnahtarIzi))) {
+  if (anaAnahtarIzi != null && anaAnahtarIzi !== '' && !(typeof anaAnahtarIzi === 'string' && ANA_ANAHTAR_IZI_BICIMI.test(anaAnahtarIzi))) {
     return res.status(400).json({ error: 'ana_anahtar_izi_gecersiz' });
   }
   if (YASAK_HOSTLAR) {
@@ -220,11 +237,14 @@ app.post('/api/exec', async (req, res) => {
     if (denetim.hata) return res.status(denetim.durum).json({ error: denetim.hata });
     connectOpts.host = denetim.adres;
   }
-  // Ana anahtar parmak izi yanıta eklenir; bağlantıyı reddetmez (ilk bağlantıda kaydetmek için).
+  // Ana anahtar parmak izi yanıta eklenir (ilk bağlantıda kaydetmek için). Bağlantıyı yalnız
+  // YASAK_ANA_ANAHTARLAR'daki bir anahtar reddeder: el sıkışma kullanıcı doğrulamasından önce kesilir.
   let anaAnahtarIzi = null;
+  let yasakAnaAnahtar = false;
   connectOpts.hostVerifier = (anahtar) => {
     anaAnahtarIzi = anahtarIzi(anahtar);
-    return true;
+    yasakAnaAnahtar = Boolean(YASAK_ANA_ANAHTARLAR?.has(anaAnahtarIzi));
+    return !yasakAnaAnahtar;
   };
   if (privateKey) {
     connectOpts.privateKey = privateKey;
@@ -263,7 +283,13 @@ app.post('/api/exec', async (req, res) => {
       });
     });
   });
-  conn.on('error', (err) => finish(502, { error: err.message }));
+  conn.on('error', (err) => {
+    if (yasakAnaAnahtar) {
+      console.error(`SSH reddedildi (yasak_ana_anahtar ${anaAnahtarIzi}): ${host}`);
+      return finish(403, { error: 'yasak_ana_anahtar' });
+    }
+    finish(502, { error: err.message });
+  });
   conn.connect(connectOpts);
 });
 
@@ -297,12 +323,20 @@ wss.on('connection', (ws, req) => {
     ws.close(4002, 'Invalid or expired token');
     return;
   }
+  // TOKEN_SECRET hem x-api-key hem jeton imzası: elde imzalanmış bir jeton da ayarı atlatamamalı.
+  if (GOVDE_ANAHTARI_KAPALI && (credentials.password || credentials.useKey !== 'default')) {
+    console.error(`SSH reddedildi (govde_anahtari_kapali): ${credentials.host}`);
+    ws.send(JSON.stringify({ type: 'error', message: 'govde_anahtari_kapali' }));
+    ws.close(4007, 'govde_anahtari_kapali');
+    return;
+  }
 
   console.log(`SSH connecting: ${credentials.user}@${credentials.host}:${credentials.port} useKey=${credentials.useKey} hasPassword=${!!credentials.password}`);
 
   const ssh = new Client();
   let stream = null;
   let anaAnahtarUyusmadi = false;
+  let yasakAnaAnahtar = false;
 
   ssh.on('ready', () => {
     ws.send(JSON.stringify({ type: 'status', message: 'connected' }));
@@ -342,6 +376,14 @@ wss.on('connection', (ws, req) => {
   });
 
   ssh.on('error', (err) => {
+    if (yasakAnaAnahtar) {
+      console.error(`SSH reddedildi (yasak_ana_anahtar): ${credentials.host}`);
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'error', message: 'yasak_ana_anahtar' }));
+      }
+      ws.close(4006, 'yasak_ana_anahtar');
+      return;
+    }
     if (anaAnahtarUyusmadi) {
       console.error(`SSH ana anahtar uyuşmuyor: ${credentials.host}`);
       if (ws.readyState === ws.OPEN) {
@@ -415,11 +457,14 @@ wss.on('connection', (ws, req) => {
   if (credentials.password) {
     connectOpts.password = credentials.password;
   }
-  // Jeton ana anahtar parmak izi taşıyorsa uyuşmayan sunucuyla bağlantı kurulmaz.
-  if (credentials.anaAnahtarIzi) {
+  // Yasak listedeki ana anahtarla, ya da jeton parmak izi taşıyorsa uyuşmayan anahtarla bağlantı
+  // kurulmaz (el sıkışma kullanıcı doğrulamasından önce kesilir). İkisi de yoksa doğrulayıcı kurulmaz.
+  if (YASAK_ANA_ANAHTARLAR || credentials.anaAnahtarIzi) {
     connectOpts.hostVerifier = (anahtar) => {
-      anaAnahtarUyusmadi = anahtarIzi(anahtar) !== credentials.anaAnahtarIzi;
-      return !anaAnahtarUyusmadi;
+      const iz = anahtarIzi(anahtar);
+      yasakAnaAnahtar = Boolean(YASAK_ANA_ANAHTARLAR?.has(iz));
+      anaAnahtarUyusmadi = Boolean(credentials.anaAnahtarIzi) && iz !== credentials.anaAnahtarIzi;
+      return !yasakAnaAnahtar && !anaAnahtarUyusmadi;
     };
   }
 
@@ -437,6 +482,13 @@ wss.on('connection', (ws, req) => {
     }
     connectOpts.host = denetim.adres;
     ssh.connect(connectOpts);
+  }).catch((err) => {
+    // ssh.connect eşzamanlı fırlatabilir (ör. çözülemeyen özel anahtar): süreci düşürmeden kapat.
+    console.error('SSH error:', err.message);
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify({ type: 'error', message: err.message }));
+    }
+    ws.close();
   });
 });
 
@@ -446,6 +498,7 @@ server.listen(PORT, HOST, () => {
   if (GOVDE_ANAHTARI_KAPALI) console.log('Güvenlik: GOVDE_ANAHTARI_KAPALI (yalnız useKey:default)');
   if (IZINLI_KOMUT) console.log(`Güvenlik: IZINLI_KOMUT_DESENI ${IZINLI_KOMUT.source}`);
   if (YASAK_HOSTLAR) console.log(`Güvenlik: YASAK_HOSTLAR ${YASAK_HOSTLAR.rules.join('; ')}`);
+  if (YASAK_ANA_ANAHTARLAR) console.log(`Güvenlik: YASAK_ANA_ANAHTARLAR ${YASAK_ANA_ANAHTARLAR.size} parmak izi`);
 });
 
 export { app, server };
