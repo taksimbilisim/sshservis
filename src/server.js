@@ -2,8 +2,10 @@ import express from 'express';
 import { createServer } from 'http';
 import { WebSocketServer } from 'ws';
 import { Client } from 'ssh2';
-import { randomBytes, createHmac, timingSafeEqual } from 'crypto';
+import { randomBytes, createHmac, createHash, timingSafeEqual } from 'crypto';
 import { readFileSync } from 'fs';
+import { BlockList, isIP } from 'net';
+import { lookup } from 'dns/promises';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 
@@ -18,6 +20,92 @@ const PORT = process.env.PORT || 3100;
 const HOST = process.env.HOST || '127.0.0.1';
 const TOKEN_SECRET = process.env.TOKEN_SECRET || randomBytes(32).toString('hex');
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').filter(Boolean);
+
+// --- Güvenlik ayarları: hepsinin varsayılanı KAPALI; boşken davranış eskisiyle aynıdır
+// (SeyirPass ve Mobile Streamer etkilenmez). Süreç başında bir kez okunur; bozuk değer süreci
+// başlatmaz (sessizce kapalı kalmaz). Ayrıntı: .env.example.
+
+// GOVDE_ANAHTARI_KAPALI: /api/token ve /api/exec gövdesinde password/privateKey kabul edilmez,
+// yalnız useKey:"default" (SSH_DEFAULT_KEY_PATH). Boş, "0", "false", "no", "off" dışındaki her değer açar.
+const GOVDE_ANAHTARI_KAPALI = !['', '0', 'false', 'no', 'off'].includes((process.env.GOVDE_ANAHTARI_KAPALI || '').trim().toLowerCase());
+// IZINLI_KOMUT_DESENI: /api/exec komutu bu düzenli ifadeye baştan sona uymalı (terminal etkilenmez).
+const IZINLI_KOMUT = komutDeseniKur(process.env.IZINLI_KOMUT_DESENI);
+// YASAK_HOSTLAR: virgülle ayrılmış IP ya da CIDR; /api/exec, /api/token ve /ws bu adreslere gitmez.
+const YASAK_HOSTLAR = yasakHostlarKur(process.env.YASAK_HOSTLAR);
+
+// Desen her zaman ^(?:desen)$ olarak sarılır (çapa yazılmasa da komutun tamamına uygulanır) ve
+// bayraksız derlenir: m bayrağı olmadığından ^/$ yalnız komutun başı/sonudur, satır sonunda eşleşmez.
+// Desen önce tek başına derlenir: "a)|(.*" gibi (?:…) grubundan kaçmaya çalışan desen derlenmez.
+function komutDeseniKur(deger) {
+  if (!deger) return null;
+  try {
+    new RegExp(deger);
+    return new RegExp(`^(?:${deger})$`);
+  } catch (e) {
+    throw new Error(`IZINLI_KOMUT_DESENI geçersiz düzenli ifade: ${e.message}`);
+  }
+}
+
+// Komutta denetim karakteri (\n, \r, \0, \t …) varsa desene bakılmadan reddedilir: kabuk bunları
+// komut ayırıcı sayabilir, desen ([^;]* gibi) onları yanlışlıkla kapsasa bile ek komut geçemez.
+function komutIzinliMi(komut) {
+  return typeof komut === 'string' && !/[\u0000-\u001f\u007f]/.test(komut) && IZINLI_KOMUT.test(komut);
+}
+
+function yasakHostlarKur(deger) {
+  const ogeler = (deger || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (ogeler.length === 0) return null;
+  const liste = new BlockList();
+  for (const oge of ogeler) {
+    const [adres, onek, ...fazla] = oge.split('/');
+    const aile = isIP(adres) === 6 ? 'ipv6' : 'ipv4';
+    try {
+      if (!isIP(adres) || fazla.length) throw new Error('IP ya da CIDR değil');
+      if (onek === undefined) liste.addAddress(adres, aile);
+      else if (/^\d{1,3}$/.test(onek)) liste.addSubnet(adres, Number(onek), aile);
+      else throw new Error('önek sayı değil');
+    } catch (e) {
+      throw new Error(`YASAK_HOSTLAR geçersiz öğe "${oge}": ${e.message}`);
+    }
+  }
+  return liste;
+}
+
+// Hostu YASAK_HOSTLAR'a göre denetler. Ad verilirse dns.lookup ile çözülen BÜTÜN adresler denetlenir;
+// IPv4-eşlemeli IPv6 (::ffff:a.b.c.d) IPv4 kuralına takılır (BlockList). Başarıda bağlantı için
+// denetlenen adresi döner: çağıran ona bağlanır, denetimle bağlantı arasında DNS değişse de liste
+// atlanamaz. Çözülemeyen ad reddedilir (502 host_cozulemedi).
+async function hostDenetle(host) {
+  const ad = String(host);
+  let adresler;
+  try {
+    adresler = isIP(ad) ? [{ address: ad, family: isIP(ad) }] : await lookup(ad, { all: true });
+  } catch {
+    return { durum: 502, hata: 'host_cozulemedi' };
+  }
+  if (adresler.length === 0) return { durum: 502, hata: 'host_cozulemedi' };
+  const yasak = adresler.some(({ address, family }) => {
+    try {
+      return YASAK_HOSTLAR.check(address, family === 6 ? 'ipv6' : 'ipv4');
+    } catch {
+      return true;
+    }
+  });
+  if (yasak) return { durum: 403, hata: 'yasak_host' };
+  return { adres: adresler[0].address };
+}
+
+// GOVDE_ANAHTARI_KAPALI açıkken gövdede kimlik bilgisi var mı (boş değerler mevcut kodda da kullanılmaz).
+function govdeAnahtariVar({ password, privateKey, useKey } = {}) {
+  return Boolean(password || privateKey || (useKey && useKey !== 'default'));
+}
+
+// Ana anahtar parmak izi, OpenSSH (ssh-keygen -l) biçiminde: "SHA256:" + base64, sonda '=' yok.
+// ssh2 hostVerifier'ı hostHash verilmeyince anahtarı ham (SSH tel biçimi) Buffer olarak verir.
+function anahtarIzi(anahtar) {
+  return 'SHA256:' + createHash('sha256').update(anahtar).digest('base64').replace(/=+$/, '');
+}
+const ANA_ANAHTAR_IZI_BICIMI = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
 // In-memory store for private keys (short-lived, cleared on restart)
 const keyStore = new Map();
@@ -46,9 +134,11 @@ function isOriginAllowed(origin) {
 // Token format: base64(json{host,port,user,exp,sig})
 // No credentials stored on this server - everything in the token
 
-function generateToken(host, port, user, password, ttlMinutes = 30, command = '', useKey = false) {
+function generateToken(host, port, user, password, ttlMinutes = 30, command = '', useKey = false, anaAnahtarIzi = '') {
   const exp = Date.now() + ttlMinutes * 60 * 1000;
   const payload = { host, port, user, password, exp, command, useKey };
+  // Yalnız verilirse eklenir → verilmeyince jeton eskisiyle aynı.
+  if (anaAnahtarIzi) payload.anaAnahtarIzi = anaAnahtarIzi;
   const data = JSON.stringify(payload);
   const sig = createHmac('sha256', TOKEN_SECRET).update(data).digest('hex');
   return Buffer.from(JSON.stringify({ ...payload, sig })).toString('base64url');
@@ -70,43 +160,72 @@ function verifyToken(token) {
 // API: Generate token (called by mobilencoderadmin Worker)
 app.use(express.json());
 
-app.post('/api/token', (req, res) => {
+app.post('/api/token', async (req, res) => {
   const authHeader = req.headers['x-api-key'];
   if (!safeEqual(authHeader, TOKEN_SECRET)) {
     return res.status(403).json({ error: 'Invalid API key' });
   }
 
-  const { host, port, user, password, privateKey, useKey, ttl, command } = req.body;
+  const { host, port, user, password, privateKey, useKey, ttl, command, anaAnahtarIzi } = req.body;
+  if (GOVDE_ANAHTARI_KAPALI && govdeAnahtariVar(req.body)) {
+    return res.status(400).json({ error: 'govde_anahtari_kapali' });
+  }
   if (!host || !user || (!password && !privateKey && !useKey)) {
     return res.status(400).json({ error: 'host, user, and password/privateKey/useKey required' });
+  }
+  // İsteğe bağlı: verilirse terminal bağlantısında sunucunun ana anahtarı bununla karşılaştırılır.
+  if (anaAnahtarIzi != null && anaAnahtarIzi !== '' && !ANA_ANAHTAR_IZI_BICIMI.test(String(anaAnahtarIzi))) {
+    return res.status(400).json({ error: 'ana_anahtar_izi_gecersiz' });
+  }
+  if (YASAK_HOSTLAR) {
+    // Jetonda istenen host kalır; /ws bağlanırken yeniden denetler (DNS arada değişebilir).
+    const denetim = await hostDenetle(host);
+    if (denetim.hata) return res.status(denetim.durum).json({ error: denetim.hata });
   }
 
   // If privateKey provided, store it temporarily and pass keyId in token
   if (privateKey) {
     const keyId = randomBytes(16).toString('hex');
     keyStore.set(keyId, { key: privateKey, expires: Date.now() + (ttl || 30) * 60 * 1000 });
-    const token = generateToken(host, port || 22, user, '', ttl || 30, command || '', keyId);
+    const token = generateToken(host, port || 22, user, '', ttl || 30, command || '', keyId, anaAnahtarIzi);
     const baseUrl = process.env.BASE_URL || `https://${req.headers.host}`;
     return res.json({ token, url: `${baseUrl}/?token=${token}` });
   }
 
   // useKey='default' means use the server's default SSH key file
-  const token = generateToken(host, port || 22, user, password || '', ttl || 30, command || '', useKey || false);
+  const token = generateToken(host, port || 22, user, password || '', ttl || 30, command || '', useKey || false, anaAnahtarIzi);
   const baseUrl = process.env.BASE_URL || `https://${req.headers.host}`;
   return res.json({ token, url: `${baseUrl}/?token=${token}` });
 });
 
 // Headless komut çalıştırma (salt-eklemeli; mobilestreamer'ın /api/token + /ws yolları etkilenmez).
-app.post('/api/exec', (req, res) => {
+app.post('/api/exec', async (req, res) => {
   if (!safeEqual(req.headers['x-api-key'], TOKEN_SECRET)) {
     return res.status(403).json({ error: 'Invalid API key' });
   }
   const { host, port = 22, user, useKey, password, privateKey, command, timeoutMs = 600000 } = req.body || {};
+  if (GOVDE_ANAHTARI_KAPALI && govdeAnahtariVar(req.body || {})) {
+    return res.status(400).json({ error: 'govde_anahtari_kapali' });
+  }
   if (!host || !user || !command) {
     return res.status(400).json({ error: 'host, user, command required' });
   }
+  if (IZINLI_KOMUT && !komutIzinliMi(command)) {
+    return res.status(403).json({ error: 'komut_izinli_degil' });
+  }
 
   const connectOpts = { host, port, username: user, readyTimeout: 15000, keepaliveInterval: 10000 };
+  if (YASAK_HOSTLAR) {
+    const denetim = await hostDenetle(host);
+    if (denetim.hata) return res.status(denetim.durum).json({ error: denetim.hata });
+    connectOpts.host = denetim.adres;
+  }
+  // Ana anahtar parmak izi yanıta eklenir; bağlantıyı reddetmez (ilk bağlantıda kaydetmek için).
+  let anaAnahtarIzi = null;
+  connectOpts.hostVerifier = (anahtar) => {
+    anaAnahtarIzi = anahtarIzi(anahtar);
+    return true;
+  };
   if (privateKey) {
     connectOpts.privateKey = privateKey;
   } else if (useKey === 'default' && process.env.SSH_DEFAULT_KEY_PATH) {
@@ -140,7 +259,7 @@ app.post('/api/exec', (req, res) => {
       stream.on('data', (d) => { stdout += d.toString(); });
       stream.stderr.on('data', (d) => { stderr += d.toString(); });
       stream.on('close', (code) => {
-        finish(200, { exitCode: code ?? -1, stdout, stderr, durationMs: Date.now() - started });
+        finish(200, { exitCode: code ?? -1, stdout, stderr, durationMs: Date.now() - started, anaAnahtarIzi });
       });
     });
   });
@@ -183,6 +302,7 @@ wss.on('connection', (ws, req) => {
 
   const ssh = new Client();
   let stream = null;
+  let anaAnahtarUyusmadi = false;
 
   ssh.on('ready', () => {
     ws.send(JSON.stringify({ type: 'status', message: 'connected' }));
@@ -222,6 +342,14 @@ wss.on('connection', (ws, req) => {
   });
 
   ssh.on('error', (err) => {
+    if (anaAnahtarUyusmadi) {
+      console.error(`SSH ana anahtar uyuşmuyor: ${credentials.host}`);
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'error', message: 'ana_anahtar_uyusmuyor' }));
+      }
+      ws.close(4005, 'ana_anahtar_uyusmuyor');
+      return;
+    }
     console.error('SSH error:', err.message);
     if (ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify({ type: 'error', message: err.message }));
@@ -287,12 +415,37 @@ wss.on('connection', (ws, req) => {
   if (credentials.password) {
     connectOpts.password = credentials.password;
   }
+  // Jeton ana anahtar parmak izi taşıyorsa uyuşmayan sunucuyla bağlantı kurulmaz.
+  if (credentials.anaAnahtarIzi) {
+    connectOpts.hostVerifier = (anahtar) => {
+      anaAnahtarUyusmadi = anahtarIzi(anahtar) !== credentials.anaAnahtarIzi;
+      return !anaAnahtarUyusmadi;
+    };
+  }
 
-  ssh.connect(connectOpts);
+  if (!YASAK_HOSTLAR) {
+    ssh.connect(connectOpts);
+    return;
+  }
+  hostDenetle(connectOpts.host).then((denetim) => {
+    if (ws.readyState !== ws.OPEN) return; // denetim sürerken tarayıcı kapattı
+    if (denetim.hata) {
+      console.error(`SSH reddedildi (${denetim.hata}): ${credentials.host}`);
+      ws.send(JSON.stringify({ type: 'error', message: denetim.hata }));
+      ws.close(4004, denetim.hata);
+      return;
+    }
+    connectOpts.host = denetim.adres;
+    ssh.connect(connectOpts);
+  });
 });
 
 server.listen(PORT, HOST, () => {
   console.log(`SSH Service running on ${HOST}:${server.address().port}`);
+  // Etkin güvenlik ayarları (ortam dosyasının doğru okunduğunu görmek için; kapalıyken satır yok).
+  if (GOVDE_ANAHTARI_KAPALI) console.log('Güvenlik: GOVDE_ANAHTARI_KAPALI (yalnız useKey:default)');
+  if (IZINLI_KOMUT) console.log(`Güvenlik: IZINLI_KOMUT_DESENI ${IZINLI_KOMUT.source}`);
+  if (YASAK_HOSTLAR) console.log(`Güvenlik: YASAK_HOSTLAR ${YASAK_HOSTLAR.rules.join('; ')}`);
 });
 
 export { app, server };
