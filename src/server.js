@@ -46,7 +46,10 @@ const AKIS_NABIZ_MS = nabizSuresiOku(process.env.AKIS_NABIZ_MS);
 function nabizSuresiOku(deger) {
   if (deger === undefined || deger === '') return 15000;
   const ms = Number(deger);
-  if (!Number.isInteger(ms) || ms <= 0) throw new Error(`AKIS_NABIZ_MS geçersiz: "${deger}" (pozitif tam sayı, ms)`);
+  // Node zamanlayıcısı 2^31-1 ms'yi aşan süreyi 1 ms sayar (nabız seli olurdu).
+  if (!Number.isInteger(ms) || ms <= 0 || ms > 2147483647) {
+    throw new Error(`AKIS_NABIZ_MS geçersiz: "${deger}" (1..2147483647 ms)`);
+  }
   return ms;
 }
 
@@ -310,8 +313,11 @@ app.post('/api/exec', async (req, res) => {
   //   {"tur":"nabiz"}                                       AKIS_NABIZ_MS boyunca başka satır yoksa
   //   {"tur":"son","exitCode":n,"durationMs":n,"anaAnahtarIzi":"SHA256:…"|null}   tamamlanınca
   //   {"tur":"hata","kod":"yasak_ana_anahtar"|"ssh_hatasi"|"zaman_asimi","mesaj":"…"}
-  // Son satır (son ya da hata) tam bir kez yazılır. İstemci koparsa SSH bağlantısı kapatılır; komut
-  // uzak sunucuda kendi başına sürebilir (TTY yok, sinyal gönderilmez).
+  // Bağlı kalan istemciye son satır (son ya da hata) tam bir kez yazılır.
+  // İstemci koparsa (ör. Cloudflare uzun akışı düşürür):
+  //  - komut başlamadıysa (bağlanılıyor / ready / exec yanıtı bekleniyor) başlatılmaz, bağlantı kapanır;
+  //  - komut başladıysa SSH oturumu AÇIK kalır: çıktı okunup atılır (kur.sh SIGPIPE ile ölmesin),
+  //    komut bitene ya da timeoutMs dolana kadar beklenir, sonra bağlantı kapanır. Satır yazılmaz.
   function akisliCalistir() {
     res.writeHead(200, {
       'Content-Type': 'application/x-ndjson; charset=utf-8',
@@ -320,40 +326,62 @@ app.post('/api/exec', async (req, res) => {
     });
     res.flushHeaders();
 
-    let bitti = false;
+    let bitti = false; // SSH tarafı sonlandı (bağlantı kapatıldı)
+    let istemciKoptu = false;
+    let komutBasladi = false;
     let nabiz = null;
     let zamanAsimi = null;
     const yaz = (satir) => {
+      if (bitti || istemciKoptu) return;
       res.write(JSON.stringify(satir) + '\n');
       clearTimeout(nabiz);
       nabiz = setTimeout(() => yaz({ tur: 'nabiz' }), AKIS_NABIZ_MS);
     };
+    // Bağlantıyı kapatır; istemci hâlâ bağlıysa son satırı yazıp yanıtı bitirir.
     const kapat = (sonSatir) => {
       if (bitti) return;
       bitti = true;
       clearTimeout(zamanAsimi);
       clearTimeout(nabiz);
       try { conn.end(); } catch { /* noop */ }
-      if (sonSatir) res.end(JSON.stringify(sonSatir) + '\n');
+      if (sonSatir && !istemciKoptu) res.end(JSON.stringify(sonSatir) + '\n');
     };
-    const hata = (kod, mesaj) => kapat({ tur: 'hata', kod, mesaj });
+    const hata = (kod, mesaj) => {
+      if (istemciKoptu && komutBasladi) console.error(`Sahipsiz komut bitmedi (${kod}): ${host}`);
+      kapat({ tur: 'hata', kod, mesaj });
+    };
 
     zamanAsimi = setTimeout(() => hata('zaman_asimi', `exec timeout (${timeoutMs} ms)`), timeoutMs);
     nabiz = setTimeout(() => yaz({ tur: 'nabiz' }), AKIS_NABIZ_MS);
-    res.on('close', () => kapat(null)); // istemci koptu (normal bitişte bitti zaten true)
+    res.on('close', () => {
+      if (bitti) return; // normal bitiş
+      istemciKoptu = true;
+      clearTimeout(nabiz);
+      if (komutBasladi) {
+        console.error(`Akış istemcisi koptu; komut sonuna kadar sürecek: ${host}`);
+      } else {
+        console.error(`Akış istemcisi koptu; komut başlatılmadı: ${host}`);
+        kapat(null);
+      }
+    });
 
     conn.on('ready', () => {
+      if (bitti || istemciKoptu) return kapat(null); // istemci gitti: komutu başlatma
       conn.exec(command, (err, stream) => {
+        if (bitti) return stream?.close(); // yanıt beklenirken istemci gitti, bağlantı kapanıyor
         if (err) return hata('ssh_hatasi', err.message);
+        komutBasladi = true;
         const cozucu = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+        // İstemci kopsa da veri dinleyicileri kalır: kanal boşaltılır, uzak komut yazarken tıkanmaz.
         const cikti = (ad, veri) => {
-          if (veri && !bitti) yaz({ tur: 'cikti', akis: ad, veri });
+          if (veri) yaz({ tur: 'cikti', akis: ad, veri });
         };
         stream.on('data', (d) => cikti('stdout', cozucu.stdout.write(d)));
         stream.stderr.on('data', (d) => cikti('stderr', cozucu.stderr.write(d)));
         stream.on('close', (code) => {
           cikti('stdout', cozucu.stdout.end());
           cikti('stderr', cozucu.stderr.end());
+          if (istemciKoptu && !bitti) console.error(`Sahipsiz komut bitti: ${host} çıkış kodu ${code ?? -1}`);
           kapat({ tur: 'son', exitCode: code ?? -1, durationMs: Date.now() - started, anaAnahtarIzi });
         });
       });

@@ -4,6 +4,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import net from 'node:net';
 import ssh2 from 'ssh2';
 import WebSocket from 'ws';
 
@@ -33,6 +34,8 @@ writeFileSync(anahtarYolu, istemciAnahtari.private, { mode: 0o600 });
 const calisanKomutlar = [];
 let kimlikDenemesi = 0; // sahte sunucuya gelen kullanıcı doğrulama istekleri
 let bekleyenKapandi = 0; // 'bekle' komutunun bağlantısı istemci tarafından kapatıldı
+// 'uzun-yaz': 40 ms arayla 10 satır yazar, sonra çıkış durumu gönderir. Kanal erken kapanırsa yarim.
+const uzunYaz = { yazilan: 0, tamam: false, yarim: false, baglantiKapandi: false };
 const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) => {
   baglanti.on('authentication', (ctx) => {
     kimlikDenemesi++;
@@ -62,6 +65,28 @@ const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) =
         }
         if (bilgi.command === 'yavas') {
           setTimeout(() => { kanal.write('bitti\n'); kanal.exit(0); kanal.end(); }, 350);
+          return;
+        }
+        if (bilgi.command === 'uzun-yaz') {
+          // Bağlantı koparsa ssh2 sunucu tarafında kanala 'close' yaymıyor: ikisi de "kanal kapandı" sayılır.
+          let kanalKapandi = false;
+          kanal.on('close', () => { kanalKapandi = true; });
+          kanal.on('error', () => {});
+          baglanti.once('close', () => { kanalKapandi = true; uzunYaz.baglantiKapandi = true; });
+          const zamanlayici = setInterval(() => {
+            if (kanalKapandi) {
+              clearInterval(zamanlayici);
+              uzunYaz.yarim = true;
+              return;
+            }
+            kanal.write(`satir ${++uzunYaz.yazilan}\n`);
+            if (uzunYaz.yazilan === 10) {
+              clearInterval(zamanlayici);
+              kanal.exit(0);
+              kanal.end();
+              uzunYaz.tamam = true;
+            }
+          }, 40);
           return;
         }
         if (bilgi.command === 'bekle') {
@@ -419,16 +444,67 @@ test('akış: bağlanamazsa ssh_hatasi, süre dolarsa zaman_asimi', { timeout: 1
   await bekleKadar(() => bekleyenKapandi > kapanmaOnce);
 });
 
-test('akış: istemci koparsa SSH bağlantısı kapatılır', { timeout: 10000 }, async () => {
+test('akış: istemci kopunca bitmeyen komutun bağlantısı timeoutMs dolunca kapanır', { timeout: 10000 }, async () => {
   const kapanmaOnce = bekleyenKapandi;
   const komutOnce = calisanKomutlar.length;
   const iptal = new AbortController();
+  const baslangic = Date.now();
   // fetch başlıklar gelince döner: komut sürerken başlıklar gitmiş olmalı.
-  const res = await akisExec(akisli, { ...yerel, password: 'gizli', command: 'bekle' }, { signal: iptal.signal });
+  const res = await akisExec(akisli, { ...yerel, password: 'gizli', command: 'bekle', timeoutMs: 700 }, { signal: iptal.signal });
   assert.equal(res.status, 200);
   await bekleKadar(() => calisanKomutlar.length > komutOnce); // komut uzakta başladı
+  await new Promise((r) => setTimeout(r, 50)); // exec yanıtı sshservis'e ulaşsın
   iptal.abort();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(bekleyenKapandi, kapanmaOnce, 'istemci kopunca bağlantı hemen kapatılmamalı');
   await bekleKadar(() => bekleyenKapandi > kapanmaOnce);
+  assert.ok(Date.now() - baslangic >= 650, 'bağlantı timeoutMs dolmadan kapandı');
+});
+
+test('akış: istemci komut başladıktan sonra koparsa komut sonuna kadar sürer, sonra bağlantı kapanır', { timeout: 10000 }, async () => {
+  Object.assign(uzunYaz, { yazilan: 0, tamam: false, yarim: false, baglantiKapandi: false });
+  const iptal = new AbortController();
+  const res = await akisExec(akisli, { ...yerel, password: 'gizli', command: 'uzun-yaz' }, { signal: iptal.signal });
+  const okuyucu = res.body.getReader();
+  let gelen = '';
+  while (!gelen.includes('"tur":"cikti"')) { // komut başladı ve ilk çıktı geldi
+    const { value, done } = await okuyucu.read();
+    assert.equal(done, false);
+    gelen += Buffer.from(value).toString();
+  }
+  iptal.abort();
+  const kopunca = uzunYaz.yazilan;
+  await bekleKadar(() => uzunYaz.tamam || uzunYaz.yarim);
+  assert.equal(uzunYaz.yarim, false, 'kanal komut bitmeden kapatıldı');
+  assert.equal(uzunYaz.tamam, true);
+  assert.equal(uzunYaz.yazilan, 10);
+  assert.ok(kopunca < 10, `kopmadan sonra da yazmalı (kopunca ${kopunca})`);
+  await bekleKadar(() => uzunYaz.baglantiKapandi); // komut bitince SSH bağlantısı kapanır
+});
+
+test('akış: istemci komut başlamadan koparsa komut çalışmaz, bağlantı kapanır', { timeout: 10000 }, async () => {
+  // Gecikmeli vekil: TCP bağlantısını 400 ms sonra sahte SSH sunucusuna aktarır (el sıkışma gecikir).
+  const komutOnce = calisanKomutlar.length;
+  let vekilKapandi = false;
+  const vekil = net.createServer((istemci) => {
+    istemci.on('error', () => {});
+    istemci.on('close', () => { vekilKapandi = true; });
+    setTimeout(() => {
+      if (istemci.destroyed) return;
+      const hedef = net.connect(sshPort, '127.0.0.1');
+      hedef.on('error', () => {});
+      istemci.pipe(hedef).pipe(istemci);
+    }, 400);
+  });
+  await new Promise((r) => vekil.listen(0, '127.0.0.1', r));
+  const iptal = new AbortController();
+  const res = await akisExec(akisli, { host: '127.0.0.1', port: vekil.address().port, user: 'root', password: 'gizli', command: 'erken-kopan' }, { signal: iptal.signal });
+  assert.equal(res.status, 200);
+  iptal.abort();
+  await bekleKadar(() => vekilKapandi);
+  await new Promise((r) => setTimeout(r, 600)); // vekilin gecikmesi geçsin
+  assert.equal(calisanKomutlar.length, komutOnce);
+  vekil.close();
 });
 
 test('akış: bağlantı öncesi doğrulama hataları normal HTTP yanıtı olarak döner', async () => {
@@ -503,6 +579,9 @@ test('bozuk ayar süreç başında hata verir', async () => {
   await assert.rejects(sunucuAc({ YASAK_ANA_ANAHTARLAR: `${beklenenIz},SHA256:kisa` }), /YASAK_ANA_ANAHTARLAR/);
   await assert.rejects(sunucuAc({ YASAK_ANA_ANAHTARLAR: 'MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48' }), /YASAK_ANA_ANAHTARLAR/);
   await assert.rejects(sunucuAc({ AKIS_NABIZ_MS: 'abc' }), /AKIS_NABIZ_MS/);
+  // Node zamanlayıcısı 2^31-1 ms üstünde 1 ms'ye düşer (nabız seli): reddedilir, sınır kabul edilir.
+  await assert.rejects(sunucuAc({ AKIS_NABIZ_MS: '2147483648' }), /AKIS_NABIZ_MS/);
+  await sunucuAc({ AKIS_NABIZ_MS: '2147483647' });
 });
 
 after(async () => {
