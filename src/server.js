@@ -6,6 +6,7 @@ import { randomBytes, createHmac, createHash, timingSafeEqual } from 'crypto';
 import { readFileSync } from 'fs';
 import { BlockList, isIP } from 'net';
 import { lookup } from 'dns/promises';
+import { StringDecoder } from 'string_decoder';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 
@@ -39,6 +40,15 @@ const YASAK_HOSTLAR = yasakHostlarKur(process.env.YASAK_HOSTLAR);
 // birini sunarsa /api/exec ve /ws bağlantıyı kullanıcı doğrulamasından ÖNCE keser (kimlik gitmez,
 // komut çalışmaz). IP listesinin aksine aktarıcı (TCP relay), IPv6 ya da başka adresle atlatılamaz.
 const YASAK_ANA_ANAHTARLAR = yasakAnaAnahtarlarKur(process.env.YASAK_ANA_ANAHTARLAR);
+// AKIS_NABIZ_MS: /api/exec akış kipinde başka satır yazılmadan bu süre geçerse {"tur":"nabiz"} yazılır.
+const AKIS_NABIZ_MS = nabizSuresiOku(process.env.AKIS_NABIZ_MS);
+
+function nabizSuresiOku(deger) {
+  if (deger === undefined || deger === '') return 15000;
+  const ms = Number(deger);
+  if (!Number.isInteger(ms) || ms <= 0) throw new Error(`AKIS_NABIZ_MS geçersiz: "${deger}" (pozitif tam sayı, ms)`);
+  return ms;
+}
 
 // Desen her zaman ^(?:desen)$ olarak sarılır (çapa yazılmasa da komutun tamamına uygulanır) ve
 // bayraksız derlenir: m bayrağı olmadığından ^/$ yalnız komutun başı/sonudur, satır sonunda eşleşmez.
@@ -220,7 +230,7 @@ app.post('/api/exec', async (req, res) => {
   if (!safeEqual(req.headers['x-api-key'], TOKEN_SECRET)) {
     return res.status(403).json({ error: 'Invalid API key' });
   }
-  const { host, port = 22, user, useKey, password, privateKey, command, timeoutMs = 600000 } = req.body || {};
+  const { host, port = 22, user, useKey, password, privateKey, command, timeoutMs = 600000, akis } = req.body || {};
   if (GOVDE_ANAHTARI_KAPALI && govdeAnahtariVar(req.body || {})) {
     return res.status(400).json({ error: 'govde_anahtari_kapali' });
   }
@@ -262,6 +272,7 @@ app.post('/api/exec', async (req, res) => {
 
   const started = Date.now();
   const conn = new Client();
+  if (akis === true) return akisliCalistir();
   let settled = false;
   const finish = (status, payload) => {
     if (settled) return;
@@ -291,6 +302,75 @@ app.post('/api/exec', async (req, res) => {
     finish(502, { error: err.message });
   });
   conn.connect(connectOpts);
+
+  // Akış kipi (gövdede akis === true): Cloudflare Tunnel yanıt başlığını en çok 125 sn bekler (sonra
+  // 524); kurulum komutu dakikalarca sürebilir. Doğrulama hataları yukarıda normal HTTP yanıtıyla
+  // döndü; buradan sonra başlıklar hemen gider (200, NDJSON) ve her satır bir JSON nesnesidir:
+  //   {"tur":"cikti","akis":"stdout"|"stderr","veri":"…"}   her çıktı parçası (UTF-8 bölünmez)
+  //   {"tur":"nabiz"}                                       AKIS_NABIZ_MS boyunca başka satır yoksa
+  //   {"tur":"son","exitCode":n,"durationMs":n,"anaAnahtarIzi":"SHA256:…"|null}   tamamlanınca
+  //   {"tur":"hata","kod":"yasak_ana_anahtar"|"ssh_hatasi"|"zaman_asimi","mesaj":"…"}
+  // Son satır (son ya da hata) tam bir kez yazılır. İstemci koparsa SSH bağlantısı kapatılır; komut
+  // uzak sunucuda kendi başına sürebilir (TTY yok, sinyal gönderilmez).
+  function akisliCalistir() {
+    res.writeHead(200, {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+
+    let bitti = false;
+    let nabiz = null;
+    let zamanAsimi = null;
+    const yaz = (satir) => {
+      res.write(JSON.stringify(satir) + '\n');
+      clearTimeout(nabiz);
+      nabiz = setTimeout(() => yaz({ tur: 'nabiz' }), AKIS_NABIZ_MS);
+    };
+    const kapat = (sonSatir) => {
+      if (bitti) return;
+      bitti = true;
+      clearTimeout(zamanAsimi);
+      clearTimeout(nabiz);
+      try { conn.end(); } catch { /* noop */ }
+      if (sonSatir) res.end(JSON.stringify(sonSatir) + '\n');
+    };
+    const hata = (kod, mesaj) => kapat({ tur: 'hata', kod, mesaj });
+
+    zamanAsimi = setTimeout(() => hata('zaman_asimi', `exec timeout (${timeoutMs} ms)`), timeoutMs);
+    nabiz = setTimeout(() => yaz({ tur: 'nabiz' }), AKIS_NABIZ_MS);
+    res.on('close', () => kapat(null)); // istemci koptu (normal bitişte bitti zaten true)
+
+    conn.on('ready', () => {
+      conn.exec(command, (err, stream) => {
+        if (err) return hata('ssh_hatasi', err.message);
+        const cozucu = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+        const cikti = (ad, veri) => {
+          if (veri && !bitti) yaz({ tur: 'cikti', akis: ad, veri });
+        };
+        stream.on('data', (d) => cikti('stdout', cozucu.stdout.write(d)));
+        stream.stderr.on('data', (d) => cikti('stderr', cozucu.stderr.write(d)));
+        stream.on('close', (code) => {
+          cikti('stdout', cozucu.stdout.end());
+          cikti('stderr', cozucu.stderr.end());
+          kapat({ tur: 'son', exitCode: code ?? -1, durationMs: Date.now() - started, anaAnahtarIzi });
+        });
+      });
+    });
+    conn.on('error', (err) => {
+      if (yasakAnaAnahtar) {
+        console.error(`SSH reddedildi (yasak_ana_anahtar ${anaAnahtarIzi}): ${host}`);
+        return hata('yasak_ana_anahtar', 'sunucunun ana anahtarı yasak listede; komut çalıştırılmadı');
+      }
+      hata('ssh_hatasi', err.message);
+    });
+    try {
+      conn.connect(connectOpts);
+    } catch (e) {
+      hata('ssh_hatasi', e.message); // başlıklar gitti: eşzamanlı hata da son satır olur
+    }
+  }
 });
 
 app.get('/api/health', (req, res) => {

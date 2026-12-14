@@ -32,6 +32,7 @@ writeFileSync(anahtarYolu, istemciAnahtari.private, { mode: 0o600 });
 
 const calisanKomutlar = [];
 let kimlikDenemesi = 0; // sahte sunucuya gelen kullanıcı doğrulama istekleri
+let bekleyenKapandi = 0; // 'bekle' komutunun bağlantısı istemci tarafından kapatıldı
 const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) => {
   baglanti.on('authentication', (ctx) => {
     kimlikDenemesi++;
@@ -46,10 +47,30 @@ const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) =
       const oturum = kabul();
       oturum.on('exec', (kabulEt, _reddet, bilgi) => {
         calisanKomutlar.push(bilgi.command);
-        const akis = kabulEt();
-        akis.write(`calisti: ${bilgi.command}\n`);
-        akis.exit(0);
-        akis.end();
+        const kanal = kabulEt();
+        if (bilgi.command === 'akis-deneme') {
+          // Parça parça çıktı; 'ş' (c5 9f) iki ayrı pakete bölünür, çıkış kodu 3.
+          kanal.write('bir\n');
+          kanal.stderr.write('uyari\n');
+          setTimeout(() => {
+            kanal.write(Buffer.from([0x69, 0x6b, 0x69, 0x20, 0xc5]));
+            kanal.write(Buffer.from([0x9f, 0x0a]));
+            kanal.exit(3);
+            kanal.end();
+          }, 30);
+          return;
+        }
+        if (bilgi.command === 'yavas') {
+          setTimeout(() => { kanal.write('bitti\n'); kanal.exit(0); kanal.end(); }, 350);
+          return;
+        }
+        if (bilgi.command === 'bekle') {
+          baglanti.once('close', () => bekleyenKapandi++); // hiç bitmez
+          return;
+        }
+        kanal.write(`calisti: ${bilgi.command}\n`);
+        kanal.exit(0);
+        kanal.end();
       });
       oturum.on('pty', (kabulEt) => kabulEt && kabulEt());
       oturum.on('shell', (kabulEt) => kabulEt().write('hazir\n'));
@@ -60,7 +81,7 @@ const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) =
 await new Promise((r) => sshSunucu.listen(0, '127.0.0.1', r));
 const sshPort = sshSunucu.address().port;
 
-const YENI_AYARLAR = ['GOVDE_ANAHTARI_KAPALI', 'IZINLI_KOMUT_DESENI', 'YASAK_HOSTLAR', 'YASAK_ANA_ANAHTARLAR'];
+const YENI_AYARLAR = ['GOVDE_ANAHTARI_KAPALI', 'IZINLI_KOMUT_DESENI', 'YASAK_HOSTLAR', 'YASAK_ANA_ANAHTARLAR', 'AKIS_NABIZ_MS'];
 const sunucular = [];
 let sayac = 0;
 async function sunucuAc(ayarlar) {
@@ -78,6 +99,8 @@ const capasiz = await sunucuAc({ IZINLI_KOMUT_DESENI: 'echo merhaba', YASAK_HOST
 const varsayilan = await sunucuAc({});
 // anahtarYasak: sahte sunucunun kendi ana anahtarı listede (hangi IP/aktarıcıdan gelinirse gelinsin).
 const anahtarYasak = await sunucuAc({ YASAK_ANA_ANAHTARLAR: ` ${baskaIz} , ${beklenenIz}` });
+// akisli: akış kipi denemeleri için kısa nabız aralığı.
+const akisli = await sunucuAc({ AKIS_NABIZ_MS: '100' });
 
 async function post(base, path, body) {
   const res = await fetch(base + path, {
@@ -321,6 +344,129 @@ test('YASAK_HOSTLAR açıkken bozuk anahtarlı terminal hatayla kapanır, süre�
   assert.equal(saglik.status, 200);
 });
 
+// --- Akış kipi (akis:true, NDJSON) ---
+
+async function akisExec(base, govde, secenek = {}) {
+  return fetch(base + '/api/exec', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': 'test-secret' },
+    body: JSON.stringify({ ...govde, akis: true }),
+    ...secenek,
+  });
+}
+
+async function satirlar(res) {
+  const metin = await res.text();
+  assert.ok(metin.endsWith('\n'), JSON.stringify(metin));
+  return metin.slice(0, -1).split('\n').map((s) => JSON.parse(s));
+}
+
+function birlestir(liste, akisAdi) {
+  return liste.filter((s) => s.tur === 'cikti' && s.akis === akisAdi).map((s) => s.veri).join('');
+}
+
+test('akış: başlıklar, çıktı satırları ve en sonda son satırı (çıkış kodu, parmak izi)', async () => {
+  const res = await akisExec(akisli, { ...yerel, password: 'gizli', command: 'akis-deneme' });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/x-ndjson; charset=utf-8');
+  assert.equal(res.headers.get('cache-control'), 'no-store, no-transform');
+  assert.equal(res.headers.get('x-accel-buffering'), 'no');
+  const liste = await satirlar(res);
+  const son = liste.at(-1);
+  assert.equal(son.tur, 'son');
+  assert.equal(son.exitCode, 3);
+  assert.equal(son.anaAnahtarIzi, beklenenIz);
+  assert.equal(typeof son.durationMs, 'number');
+  assert.deepEqual(Object.keys(son), ['tur', 'exitCode', 'durationMs', 'anaAnahtarIzi']);
+  const ara = liste.slice(0, -1);
+  assert.ok(ara.every((s) => (s.tur === 'cikti' && Object.keys(s).join() === 'tur,akis,veri') || s.tur === 'nabiz'), JSON.stringify(ara));
+  assert.equal(birlestir(ara, 'stdout'), 'bir\niki ş\n'); // çok baytlı karakter parçalar arasında bölünmez
+  assert.equal(birlestir(ara, 'stderr'), 'uyari\n');
+});
+
+test('akış: sessiz geçen her aralıkta nabız satırı yazılır', async () => {
+  const res = await akisExec(akisli, { ...yerel, password: 'gizli', command: 'yavas' });
+  const liste = await satirlar(res);
+  assert.ok(liste.some((s) => s.tur === 'nabiz'), JSON.stringify(liste));
+  assert.ok(liste.filter((s) => s.tur === 'nabiz').every((s) => Object.keys(s).join() === 'tur'));
+  assert.equal(birlestir(liste, 'stdout'), 'bitti\n');
+  assert.deepEqual({ ...liste.at(-1), durationMs: 0 }, { tur: 'son', exitCode: 0, durationMs: 0, anaAnahtarIzi: beklenenIz });
+});
+
+test('akış: yasak ana anahtar son satırda hata, komut çalışmaz', async () => {
+  const komutOnce = calisanKomutlar.length;
+  const kimlikOnce = kimlikDenemesi;
+  const res = await akisExec(anahtarYasak, { ...yerel, password: 'gizli', command: 'echo merhaba' });
+  assert.equal(res.status, 200);
+  const liste = await satirlar(res);
+  assert.equal(liste.length, 1, JSON.stringify(liste));
+  assert.equal(liste[0].tur, 'hata');
+  assert.equal(liste[0].kod, 'yasak_ana_anahtar');
+  assert.equal(typeof liste[0].mesaj, 'string');
+  assert.equal(calisanKomutlar.length, komutOnce);
+  assert.equal(kimlikDenemesi, kimlikOnce);
+});
+
+test('akış: bağlanamazsa ssh_hatasi, süre dolarsa zaman_asimi', { timeout: 10000 }, async () => {
+  const baglanamaz = await satirlar(await akisExec(akisli, { host: '127.0.0.1', port: 1, user: 'root', password: 'gizli', command: 'uptime' }));
+  assert.equal(baglanamaz.at(-1).tur, 'hata');
+  assert.equal(baglanamaz.at(-1).kod, 'ssh_hatasi');
+  assert.match(baglanamaz.at(-1).mesaj, /ECONNREFUSED/);
+  const kapanmaOnce = bekleyenKapandi;
+  const sure = await satirlar(await akisExec(akisli, { ...yerel, password: 'gizli', command: 'bekle', timeoutMs: 300 }));
+  assert.deepEqual(Object.keys(sure.at(-1)), ['tur', 'kod', 'mesaj']);
+  assert.equal(sure.at(-1).kod, 'zaman_asimi');
+  await bekleKadar(() => bekleyenKapandi > kapanmaOnce);
+});
+
+test('akış: istemci koparsa SSH bağlantısı kapatılır', { timeout: 10000 }, async () => {
+  const kapanmaOnce = bekleyenKapandi;
+  const komutOnce = calisanKomutlar.length;
+  const iptal = new AbortController();
+  // fetch başlıklar gelince döner: komut sürerken başlıklar gitmiş olmalı.
+  const res = await akisExec(akisli, { ...yerel, password: 'gizli', command: 'bekle' }, { signal: iptal.signal });
+  assert.equal(res.status, 200);
+  await bekleKadar(() => calisanKomutlar.length > komutOnce); // komut uzakta başladı
+  iptal.abort();
+  await bekleKadar(() => bekleyenKapandi > kapanmaOnce);
+});
+
+test('akış: bağlantı öncesi doğrulama hataları normal HTTP yanıtı olarak döner', async () => {
+  const durumlar = [
+    [kisitli, { ...yerel, password: 'gizli', command: 'echo merhaba' }, 400, 'govde_anahtari_kapali'],
+    [kisitli, { ...yerel, useKey: 'default', command: 'echo merhaba; id' }, 403, 'komut_izinli_degil'],
+    [kisitli, { host: '10.9.9.9', user: 'root', useKey: 'default', command: 'echo merhaba' }, 403, 'yasak_host'],
+    [akisli, { host: '127.0.0.1', user: 'root' }, 400, 'host, user, command required'],
+    [akisli, { ...yerel, command: 'uptime' }, 400, 'password, privateKey or useKey:default required'],
+  ];
+  for (const [base, govde, durum, hata] of durumlar) {
+    const res = await akisExec(base, govde);
+    assert.equal(res.status, durum, hata);
+    assert.match(res.headers.get('content-type'), /^application\/json/);
+    assert.deepEqual(await res.json(), { error: hata });
+  }
+  const anahtarsiz = await fetch(akisli + '/api/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...yerel, command: 'uptime', akis: true }) });
+  assert.equal(anahtarsiz.status, 403);
+  assert.deepEqual(await anahtarsiz.json(), { error: 'Invalid API key' });
+});
+
+test('akış: yalnız akis === true açar; diğer değerlerde yanıt eskisi gibi JSON', async () => {
+  for (const akis of ['true', 1, 'evet', false, null]) {
+    const r = await post(akisli, '/api/exec', { ...yerel, password: 'gizli', command: 'akis-deneme', akis });
+    assert.equal(r.status, 200, JSON.stringify(akis));
+    assert.deepEqual(Object.keys(r.json), ['exitCode', 'stdout', 'stderr', 'durationMs', 'anaAnahtarIzi']);
+    assert.equal(r.json.exitCode, 3);
+  }
+});
+
+async function bekleKadar(kosul, sureMs = 3000) {
+  const bitis = Date.now() + sureMs;
+  while (!kosul()) {
+    if (Date.now() > bitis) assert.fail('koşul zamanında gerçekleşmedi');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 // --- Geriye uyum: ayarlar yokken ---
 
 test('ayarlar yokken: password/privateKey gövdesi ve her komut eskisi gibi çalışır', async () => {
@@ -356,6 +502,7 @@ test('bozuk ayar süreç başında hata verir', async () => {
   await assert.rejects(sunucuAc({ YASAK_HOSTLAR: '10.9.9.0/33' }), /YASAK_HOSTLAR/);
   await assert.rejects(sunucuAc({ YASAK_ANA_ANAHTARLAR: `${beklenenIz},SHA256:kisa` }), /YASAK_ANA_ANAHTARLAR/);
   await assert.rejects(sunucuAc({ YASAK_ANA_ANAHTARLAR: 'MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48' }), /YASAK_ANA_ANAHTARLAR/);
+  await assert.rejects(sunucuAc({ AKIS_NABIZ_MS: 'abc' }), /AKIS_NABIZ_MS/);
 });
 
 after(async () => {
