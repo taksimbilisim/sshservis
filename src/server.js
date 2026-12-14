@@ -312,12 +312,15 @@ app.post('/api/exec', async (req, res) => {
   //   {"tur":"cikti","akis":"stdout"|"stderr","veri":"…"}   her çıktı parçası (UTF-8 bölünmez)
   //   {"tur":"nabiz"}                                       AKIS_NABIZ_MS boyunca başka satır yoksa
   //   {"tur":"son","exitCode":n,"durationMs":n,"anaAnahtarIzi":"SHA256:…"|null}   tamamlanınca
-  //   {"tur":"hata","kod":"yasak_ana_anahtar"|"ssh_hatasi"|"zaman_asimi","mesaj":"…"}
+  //   {"tur":"hata","kod":"yasak_ana_anahtar"|"ssh_hatasi"|"zaman_asimi"|"baglanti_koptu","mesaj":"…"}
+  //   baglanti_koptu: hedef bağlantısı komut sürerken koptu, çıkış durumu gelmedi → sonuç bilinmiyor.
+  //   Gerçek çıkış durumu (sıfırdan farklı ya da sinyal; sinyalde exitCode -1) her zaman "son" verir.
   // Bağlı kalan istemciye son satır (son ya da hata) tam bir kez yazılır.
   // İstemci koparsa (ör. Cloudflare uzun akışı düşürür):
-  //  - komut başlamadıysa (bağlanılıyor / ready / exec yanıtı bekleniyor) başlatılmaz, bağlantı kapanır;
-  //  - komut başladıysa SSH oturumu AÇIK kalır: çıktı okunup atılır (kur.sh SIGPIPE ile ölmesin),
-  //    komut bitene ya da timeoutMs dolana kadar beklenir, sonra bağlantı kapanır. Satır yazılmaz.
+  //  - exec isteği gönderilmediyse (bağlanılıyor / ready öncesi) komut başlatılmaz, bağlantı kapanır;
+  //  - exec isteği gönderildiyse (onay beklenirken de) SSH oturumu AÇIK kalır: çıktı okunup atılır
+  //    (kur.sh SIGPIPE ile ölmesin), komut bitene ya da timeoutMs dolana kadar beklenir, sonra
+  //    bağlantı kapanır. Satır yazılmaz.
   function akisliCalistir() {
     res.writeHead(200, {
       'Content-Type': 'application/x-ndjson; charset=utf-8',
@@ -328,7 +331,8 @@ app.post('/api/exec', async (req, res) => {
 
     let bitti = false; // SSH tarafı sonlandı (bağlantı kapatıldı)
     let istemciKoptu = false;
-    let komutBasladi = false;
+    let komutBasladi = false; // exec isteği gönderildi: uzak komut başlamış olabilir
+    let kanalAcik = false; // exec onaylandı, komut sürüyor (çıkış durumu bekleniyor)
     let nabiz = null;
     let zamanAsimi = null;
     const yaz = (satir) => {
@@ -347,7 +351,7 @@ app.post('/api/exec', async (req, res) => {
       if (sonSatir && !istemciKoptu) res.end(JSON.stringify(sonSatir) + '\n');
     };
     const hata = (kod, mesaj) => {
-      if (istemciKoptu && komutBasladi) console.error(`Sahipsiz komut bitmedi (${kod}): ${host}`);
+      if (istemciKoptu && komutBasladi && !bitti) console.error(`Sahipsiz komut bitmedi (${kod}): ${host}`);
       kapat({ tur: 'hata', kod, mesaj });
     };
 
@@ -367,10 +371,13 @@ app.post('/api/exec', async (req, res) => {
 
     conn.on('ready', () => {
       if (bitti || istemciKoptu) return kapat(null); // istemci gitti: komutu başlatma
+      // sshd komutu başlatıp sonra onaylar: istek gider gitmez "başladı" sayılır, onay beklenirken
+      // istemci koparsa oturum kapatılmaz (yoksa başlamış kur.sh yarıda ölür).
+      komutBasladi = true;
       conn.exec(command, (err, stream) => {
-        if (bitti) return stream?.close(); // yanıt beklenirken istemci gitti, bağlantı kapanıyor
+        if (bitti) return stream?.close(); // onay beklenirken zaman aşımı: bağlantı kapanıyor
         if (err) return hata('ssh_hatasi', err.message);
-        komutBasladi = true;
+        kanalAcik = true;
         const cozucu = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
         // İstemci kopsa da veri dinleyicileri kalır: kanal boşaltılır, uzak komut yazarken tıkanmaz.
         const cikti = (ad, veri) => {
@@ -378,9 +385,13 @@ app.post('/api/exec', async (req, res) => {
         };
         stream.on('data', (d) => cikti('stdout', cozucu.stdout.write(d)));
         stream.stderr.on('data', (d) => cikti('stderr', cozucu.stderr.write(d)));
+        // ssh2 'close': çıkış durumunda kod (sayı), sinyalde null; hiç çıkış bilgisi gelmediyse
+        // (hedef bağlantısı komut sürerken koptu) undefined → sonuç bilinmiyor: baglanti_koptu.
         stream.on('close', (code) => {
+          kanalAcik = false;
           cikti('stdout', cozucu.stdout.end());
           cikti('stderr', cozucu.stderr.end());
+          if (code === undefined) return hata('baglanti_koptu', 'SSH bağlantısı komut bitmeden koptu');
           if (istemciKoptu && !bitti) console.error(`Sahipsiz komut bitti: ${host} çıkış kodu ${code ?? -1}`);
           kapat({ tur: 'son', exitCode: code ?? -1, durationMs: Date.now() - started, anaAnahtarIzi });
         });
@@ -391,7 +402,8 @@ app.post('/api/exec', async (req, res) => {
         console.error(`SSH reddedildi (yasak_ana_anahtar ${anaAnahtarIzi}): ${host}`);
         return hata('yasak_ana_anahtar', 'sunucunun ana anahtarı yasak listede; komut çalıştırılmadı');
       }
-      hata('ssh_hatasi', err.message);
+      // Komut sürerken bağlantı hatası (RST, keepalive zaman aşımı): sonuç bilinmiyor.
+      hata(kanalAcik ? 'baglanti_koptu' : 'ssh_hatasi', err.message);
     });
     try {
       conn.connect(connectOpts);

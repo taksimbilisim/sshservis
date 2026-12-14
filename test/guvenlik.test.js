@@ -50,7 +50,29 @@ const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) =
       const oturum = kabul();
       oturum.on('exec', (kabulEt, _reddet, bilgi) => {
         calisanKomutlar.push(bilgi.command);
+        if (bilgi.command === 'gec-onay') {
+          // Gerçek sshd komutu başlatıp sonra onaylar: komut başladı, onay 300 ms gecikir.
+          let kapandi = false;
+          baglanti.once('close', () => { kapandi = true; uzunYaz.baglantiKapandi = true; });
+          setTimeout(() => {
+            if (kapandi) { uzunYaz.yarim = true; return; }
+            uzunYazBaslat(kabulEt(), baglanti);
+          }, 300);
+          return;
+        }
         const kanal = kabulEt();
+        if (bilgi.command === 'kopar') {
+          // Komut sürerken hedef bağlantıyı (temiz biçimde) kapatır; çıkış durumu gönderilmez.
+          kanal.write('once\n');
+          setTimeout(() => baglanti.end(), 50);
+          return;
+        }
+        if (bilgi.command === 'sinyal') {
+          kanal.write('x\n');
+          kanal.exit('KILL'); // exit-signal: gerçek bir bitiş
+          kanal.end();
+          return;
+        }
         if (bilgi.command === 'akis-deneme') {
           // Parça parça çıktı; 'ş' (c5 9f) iki ayrı pakete bölünür, çıkış kodu 3.
           kanal.write('bir\n');
@@ -68,25 +90,7 @@ const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) =
           return;
         }
         if (bilgi.command === 'uzun-yaz') {
-          // Bağlantı koparsa ssh2 sunucu tarafında kanala 'close' yaymıyor: ikisi de "kanal kapandı" sayılır.
-          let kanalKapandi = false;
-          kanal.on('close', () => { kanalKapandi = true; });
-          kanal.on('error', () => {});
-          baglanti.once('close', () => { kanalKapandi = true; uzunYaz.baglantiKapandi = true; });
-          const zamanlayici = setInterval(() => {
-            if (kanalKapandi) {
-              clearInterval(zamanlayici);
-              uzunYaz.yarim = true;
-              return;
-            }
-            kanal.write(`satir ${++uzunYaz.yazilan}\n`);
-            if (uzunYaz.yazilan === 10) {
-              clearInterval(zamanlayici);
-              kanal.exit(0);
-              kanal.end();
-              uzunYaz.tamam = true;
-            }
-          }, 40);
+          uzunYazBaslat(kanal, baglanti);
           return;
         }
         if (bilgi.command === 'bekle') {
@@ -105,6 +109,60 @@ const sshSunucu = new SshSunucu({ hostKeys: [anaAnahtar.private] }, (baglanti) =
 });
 await new Promise((r) => sshSunucu.listen(0, '127.0.0.1', r));
 const sshPort = sshSunucu.address().port;
+
+// 'uzun-yaz' davranışı: 40 ms arayla 10 satır, sonra çıkış durumu 0.
+function uzunYazBaslat(kanal, baglanti) {
+  // Bağlantı koparsa ssh2 sunucu tarafında kanala 'close' yaymıyor: ikisi de "kanal kapandı" sayılır.
+  let kanalKapandi = false;
+  kanal.on('close', () => { kanalKapandi = true; });
+  kanal.on('error', () => {});
+  baglanti.once('close', () => { kanalKapandi = true; uzunYaz.baglantiKapandi = true; });
+  const zamanlayici = setInterval(() => {
+    if (kanalKapandi) {
+      clearInterval(zamanlayici);
+      uzunYaz.yarim = true;
+      return;
+    }
+    kanal.write(`satir ${++uzunYaz.yazilan}\n`);
+    if (uzunYaz.yazilan === 10) {
+      clearInterval(zamanlayici);
+      kanal.exit(0);
+      kanal.end();
+      uzunYaz.tamam = true;
+    }
+  }, 40);
+}
+
+// Sahte SSH sunucusuna TCP vekili: gecikmeli aktarım ve hedef tarafı koparma (RST) için.
+async function vekilAc(gecikmeMs = 0) {
+  const durum = { kapandi: false, ciftler: [] };
+  const sunucu = net.createServer((istemci) => {
+    istemci.on('error', () => {});
+    istemci.on('close', () => { durum.kapandi = true; });
+    setTimeout(() => {
+      if (istemci.destroyed) return;
+      const hedef = net.connect(sshPort, '127.0.0.1');
+      hedef.on('error', () => {});
+      durum.ciftler.push([istemci, hedef]);
+      istemci.pipe(hedef).pipe(istemci);
+    }, gecikmeMs);
+  });
+  await new Promise((r) => sunucu.listen(0, '127.0.0.1', r));
+  return {
+    port: sunucu.address().port,
+    durum,
+    sifirla: () => durum.ciftler.forEach(([a, b]) => { a.resetAndDestroy(); b.resetAndDestroy(); }),
+    kapat: () => sunucu.close(),
+  };
+}
+
+// Sunucunun console.error satırlarını yakalar (server.js aynı süreçte çalışıyor).
+function gunlukYakala() {
+  const satirlar = [];
+  const asil = console.error;
+  console.error = (...a) => { satirlar.push(a.join(' ')); asil(...a); };
+  return { satirlar, birak: () => { console.error = asil; } };
+}
 
 const YENI_AYARLAR = ['GOVDE_ANAHTARI_KAPALI', 'IZINLI_KOMUT_DESENI', 'YASAK_HOSTLAR', 'YASAK_ANA_ANAHTARLAR', 'AKIS_NABIZ_MS'];
 const sunucular = [];
@@ -485,26 +543,105 @@ test('akış: istemci komut başladıktan sonra koparsa komut sonuna kadar süre
 test('akış: istemci komut başlamadan koparsa komut çalışmaz, bağlantı kapanır', { timeout: 10000 }, async () => {
   // Gecikmeli vekil: TCP bağlantısını 400 ms sonra sahte SSH sunucusuna aktarır (el sıkışma gecikir).
   const komutOnce = calisanKomutlar.length;
-  let vekilKapandi = false;
-  const vekil = net.createServer((istemci) => {
-    istemci.on('error', () => {});
-    istemci.on('close', () => { vekilKapandi = true; });
-    setTimeout(() => {
-      if (istemci.destroyed) return;
-      const hedef = net.connect(sshPort, '127.0.0.1');
-      hedef.on('error', () => {});
-      istemci.pipe(hedef).pipe(istemci);
-    }, 400);
-  });
-  await new Promise((r) => vekil.listen(0, '127.0.0.1', r));
+  const vekil = await vekilAc(400);
   const iptal = new AbortController();
-  const res = await akisExec(akisli, { host: '127.0.0.1', port: vekil.address().port, user: 'root', password: 'gizli', command: 'erken-kopan' }, { signal: iptal.signal });
+  const res = await akisExec(akisli, { host: '127.0.0.1', port: vekil.port, user: 'root', password: 'gizli', command: 'erken-kopan' }, { signal: iptal.signal });
   assert.equal(res.status, 200);
   iptal.abort();
-  await bekleKadar(() => vekilKapandi);
+  await bekleKadar(() => vekil.durum.kapandi);
   await new Promise((r) => setTimeout(r, 600)); // vekilin gecikmesi geçsin
   assert.equal(calisanKomutlar.length, komutOnce);
-  vekil.close();
+  vekil.kapat();
+});
+
+test('akış: exec isteği gittikten sonra (onay gelmeden) istemci koparsa komut sonuna kadar sürer', { timeout: 10000 }, async () => {
+  Object.assign(uzunYaz, { yazilan: 0, tamam: false, yarim: false, baglantiKapandi: false });
+  const gunluk = gunlukYakala();
+  try {
+    const komutOnce = calisanKomutlar.length;
+    const iptal = new AbortController();
+    const res = await akisExec(akisli, { ...yerel, password: 'gizli', command: 'gec-onay' }, { signal: iptal.signal });
+    assert.equal(res.status, 200);
+    await bekleKadar(() => calisanKomutlar.length > komutOnce); // exec isteği sunucuya ulaştı, onay bekleniyor
+    iptal.abort();
+    await bekleKadar(() => uzunYaz.tamam || uzunYaz.yarim);
+    assert.equal(uzunYaz.yarim, false, 'komut onay beklenirken bağlantı kapatıldı');
+    assert.equal(uzunYaz.yazilan, 10);
+    await bekleKadar(() => uzunYaz.baglantiKapandi);
+    await bekleKadar(() => gunluk.satirlar.some((l) => l.includes('Sahipsiz komut bitti')));
+    assert.deepEqual(gunluk.satirlar.filter((l) => /Akış istemcisi koptu|Sahipsiz/.test(l)), [
+      'Akış istemcisi koptu; komut sonuna kadar sürecek: 127.0.0.1',
+      'Sahipsiz komut bitti: 127.0.0.1 çıkış kodu 0',
+    ]);
+  } finally {
+    gunluk.birak();
+  }
+});
+
+test('akış: hedef bağlantısı komut sürerken koparsa son satır hata baglanti_koptu', { timeout: 10000 }, async () => {
+  // Temiz kapanış (çıkış durumu yok)
+  const temiz = await satirlar(await akisExec(akisli, { ...yerel, password: 'gizli', command: 'kopar' }));
+  assert.equal(birlestir(temiz, 'stdout'), 'once\n');
+  assert.deepEqual(Object.keys(temiz.at(-1)), ['tur', 'kod', 'mesaj']);
+  assert.equal(temiz.at(-1).tur, 'hata');
+  assert.equal(temiz.at(-1).kod, 'baglanti_koptu');
+  // Bağlantı sıfırlanması (RST → soket hatası)
+  Object.assign(uzunYaz, { yazilan: 0, tamam: false, yarim: false, baglantiKapandi: false });
+  const vekil = await vekilAc();
+  const res = await akisExec(akisli, { host: '127.0.0.1', port: vekil.port, user: 'root', password: 'gizli', command: 'uzun-yaz' });
+  const okuyucu = res.body.getReader();
+  let gelen = '';
+  while (!gelen.includes('"tur":"cikti"')) {
+    const { value } = await okuyucu.read();
+    gelen += Buffer.from(value).toString();
+  }
+  vekil.sifirla();
+  for (;;) {
+    const { value, done } = await okuyucu.read();
+    if (done) break;
+    gelen += Buffer.from(value).toString();
+  }
+  const son = JSON.parse(gelen.trim().split('\n').at(-1));
+  assert.equal(son.tur, 'hata');
+  assert.equal(son.kod, 'baglanti_koptu');
+  vekil.kapat();
+});
+
+test('akış: gerçek çıkış durumu (sıfırdan farklı ya da sinyal) son satırı verir', async () => {
+  const kod3 = await satirlar(await akisExec(akisli, { ...yerel, password: 'gizli', command: 'akis-deneme' }));
+  assert.equal(kod3.at(-1).tur, 'son');
+  assert.equal(kod3.at(-1).exitCode, 3);
+  const sinyal = await satirlar(await akisExec(akisli, { ...yerel, password: 'gizli', command: 'sinyal' }));
+  assert.equal(sinyal.at(-1).tur, 'son');
+  assert.equal(sinyal.at(-1).exitCode, -1);
+});
+
+test('akış: sahipsiz komutun hedef bağlantısı koparsa günlüğe tek satır yazılır', { timeout: 10000 }, async () => {
+  Object.assign(uzunYaz, { yazilan: 0, tamam: false, yarim: false, baglantiKapandi: false });
+  const gunluk = gunlukYakala();
+  const vekil = await vekilAc();
+  try {
+    const iptal = new AbortController();
+    const res = await akisExec(akisli, { host: '127.0.0.1', port: vekil.port, user: 'root', password: 'gizli', command: 'uzun-yaz' }, { signal: iptal.signal });
+    const okuyucu = res.body.getReader();
+    let gelen = '';
+    while (!gelen.includes('"tur":"cikti"')) {
+      const { value } = await okuyucu.read();
+      gelen += Buffer.from(value).toString();
+    }
+    iptal.abort();
+    await bekleKadar(() => gunluk.satirlar.some((l) => l.includes('komut sonuna kadar sürecek')));
+    vekil.sifirla();
+    await bekleKadar(() => gunluk.satirlar.some((l) => l.includes('Sahipsiz komut')));
+    await new Promise((r) => setTimeout(r, 200)); // olası ikinci satır için
+    assert.deepEqual(gunluk.satirlar.filter((l) => /Akış istemcisi koptu|Sahipsiz/.test(l)), [
+      'Akış istemcisi koptu; komut sonuna kadar sürecek: 127.0.0.1',
+      'Sahipsiz komut bitmedi (baglanti_koptu): 127.0.0.1',
+    ]);
+  } finally {
+    gunluk.birak();
+    vekil.kapat();
+  }
 });
 
 test('akış: bağlantı öncesi doğrulama hataları normal HTTP yanıtı olarak döner', async () => {
